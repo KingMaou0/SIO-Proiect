@@ -1,140 +1,143 @@
 /*
- * NOD 1 (Arduino Nano) - Terminal Acces RFID + Servo + LED-uri + Radio cu ACK Software
- * Pini: LED_VERDE=D2, SERVO=D3, LED_ROSU=D4, BUZ=D5, NRF_CE=D7, NRF_CSN=D8,
- *       RC_RST=D9, RC_SS=D10, MOSI=D11, MISO=D12, SCK=D13 | Baud: 9600
+ * NOD 1 - Arduino Nano - Terminal acces la usa
+ * RFID RC522 + Servo SG90 + LED verde/rosu + Buzzer + nRF24L01+ (TX cu ACK software)
+ *
+ *
+ * Pini:
+ *   PD2 = D2  LED verde      PB0 = D8   CSN nRF24
+ *   PD3 = D3  servo          PB1 = D9   RST RC522
+ *   PD4 = D4  LED rosu       PB2 = D10  SDA(SS) RC522
+ *   PD5 = D5  buzzer         PB3 = D11  MOSI
+ *   PD7 = D7  CE nRF24       PB4 = D12  MISO
+ *                            PB5 = D13  SCK
+ *   UART 9600 baud pentru Serial Monitor
+ *
+ * Protocol radio:
+ *   - pachet de 32 octeti: text terminat cu 0 + octetul 31 = numar de secventa
+ *   - Nod 2 trimite inapoi exact acelasi pachet (ecou) = ACK
+ *   - daca nu vine ecoul in 150 ms, retrimitem, maxim 10 incercari
  */
+
+#ifndef F_CPU
+#define F_CPU 16000000UL
+#endif
+
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <util/delay.h>
 #include <stdint.h>
 
-#define REG8(a)   (*(volatile uint8_t  *)(a))
-#define REG16(a)  (*(volatile uint16_t *)(a))
-#define R_PORTB   REG8(0x25)
-#define R_DDRB    REG8(0x24)
-#define R_PORTD   REG8(0x2B)
-#define R_DDRD    REG8(0x2A)
-#define R_SPCR    REG8(0x4C)
-#define R_SPSR    REG8(0x4D)
-#define R_SPDR    REG8(0x4E)
-#define R_SREG    REG8(0x5F)
-#define R_TIMSK0  REG8(0x6E)
-#define R_TIMSK1  REG8(0x6F)
-#define R_TCCR1A  REG8(0x80)
-#define R_TCCR1B  REG8(0x81)
-#define R_OCR1A   REG16(0x88)
-#define R_OCR1B   REG16(0x8A)
-#define R_UCSR0A  REG8(0xC0)
-#define R_UCSR0B  REG8(0xC1)
-#define R_UCSR0C  REG8(0xC2)
-#define R_UBRR0   REG16(0xC4)
-#define R_UDR0    REG8(0xC6)
+// pini
+#define LED_V    PD2
+#define SERVO    PD3
+#define LED_R    PD4
+#define BUZ      PD5
+#define NRF_CE   PD7
 
-#define P_NRF_CSN 0   // PB0 = D8
-#define P_RC_RST  1   // PB1 = D9
-#define P_RC_SS   2   // PB2 = D10
-#define P_MOSI    3   // PB3 = D11
-#define P_MISO    4   // PB4 = D12
-#define P_SCK     5   // PB5 = D13
+#define NRF_CSN  PB0
+#define RC_RST   PB1
+#define RC_SS    PB2
 
-#define P_LED_V   2   // PD2 = D2 (LED Verde - SAFE)
-#define P_SERVO   3   // PD3 = D3
-#define P_LED_R   4   // PD4 = D4 (LED Rosu - INTRUS)
-#define P_BUZ     5   // PD5 = D5
-#define P_NRF_CE  7   // PD7 = D7
+// setari
+#define SERVO_INCHIS   1088   // 0.5us/tick -> 544 us  (~0 grade)
+#define SERVO_DESCHIS  2944   // 0.5us/tick -> 1472 us (~90 grade)
 
-#define CLI() __asm__ __volatile__("cli" ::: "memory")
-#define SEI() __asm__ __volatile__("sei" ::: "memory")
+#define MAX_INCERCARI  10
+#define TIMEOUT_ACK_MS 150
 
-#define SERVO_CLOSED  1088
-#define SERVO_OPEN    2944
+const uint8_t ADRESA_RF[5] = {'0', '0', '0', '0', '1'};
+const uint8_t UID_BUN[4]   = {0x76, 0x4B, 0x2E, 0x03};   // cardul alb
+const char HANDSHAKE[]     = "Alex te bat cu LCD-ul paralel!";
 
-static const uint8_t RF_ADDR[5] = {'0','0','0','0','1'};
-// UID-ul cardului tau autorizat (76 4B 2E 03)
-static const uint8_t VALID_UID[4] = {0x76, 0x4B, 0x2E, 0x03};
+uint8_t secventa = 0;   // creste la fiecare mesaj, Nod 2 il foloseste ca sa nu ia dubluri
 
-#define NRF_CSN_L()  (R_PORTB &= ~(1 << P_NRF_CSN))
-#define NRF_CSN_H()  (R_PORTB |=  (1 << P_NRF_CSN))
-#define RC_RST_L()   (R_PORTB &= ~(1 << P_RC_RST))
-#define RC_RST_H()   (R_PORTB |=  (1 << P_RC_RST))
-#define RC_SS_L()    (R_PORTB &= ~(1 << P_RC_SS))
-#define RC_SS_H()    (R_PORTB |=  (1 << P_RC_SS))
-#define NRF_CE_L()   (R_PORTD &= ~(1 << P_NRF_CE))
-#define NRF_CE_H()   (R_PORTD |=  (1 << P_NRF_CE))
-#define BUZ_ON()     (R_PORTD |=  (1 << P_BUZ))
-#define BUZ_OFF()    (R_PORTD &= ~(1 << P_BUZ))
-#define LED_V_ON()   (R_PORTD |=  (1 << P_LED_V))
-#define LED_V_OFF()  (R_PORTD &= ~(1 << P_LED_V))
-#define LED_R_ON()   (R_PORTD |=  (1 << P_LED_R))
-#define LED_R_OFF()  (R_PORTD &= ~(1 << P_LED_R))
-
-/* ---------- Utilitare ---------- */
-static void delay_us(uint16_t n) {
-  while (n--) {
-    __asm__ __volatile__("nop\n nop\n nop\n nop\n nop\n nop\n"
-                         "nop\n nop\n nop\n nop\n nop\n nop\n");
-  }
+// intarzieri 
+// _delay_ms vrea constanta, asa ca facem bucla de 1 ms
+void pauza_ms(uint16_t ms) {
+  while (ms--) _delay_ms(1);
 }
-static void delay_ms(uint16_t n) { while (n--) delay_us(1000); }
-static void mem_zero(uint8_t *p, uint8_t n) { while (n--) *p++ = 0; }
-
-static bool str_eq(const char *a, const char *b) {
-  while (*a && *b) {
-    if (*a++ != *b++) return false;
-  }
-  return (*a == *b);
+void pauza_us(uint16_t us) {
+  while (us--) _delay_us(1);
 }
 
-/* ---------- UART0 (Serial 9600 baud) ---------- */
-static void uart_init() {
-  R_UBRR0 = 103;
-  R_UCSR0B = (1 << 3);
-  R_UCSR0C = (1 << 2) | (1 << 1);
+// UART (doar TX)
+void uart_init() {
+  UBRR0 = 103;                                // 16MHz / (16 * 9600) - 1
+  UCSR0B = (1 << TXEN0);
+  UCSR0C = (1 << UCSZ01) | (1 << UCSZ00);     // 8N1
 }
-static void uart_char(char c) { while (!(R_UCSR0A & (1 << 5))); R_UDR0 = c; }
-static void uart_str(const char *s) { while (*s) uart_char(*s++); }
-static void uart_hex(uint8_t v) {
-  const char *hx = "0123456789ABCDEF";
-  uart_char(hx[v >> 4]); uart_char(hx[v & 0x0F]);
+void uart_char(char c) {
+  while (!(UCSR0A & (1 << UDRE0)));
+  UDR0 = c;
 }
-static void uart_ln(const char *s) { uart_str(s); uart_str("\r\n"); }
-static void uart_dec(uint16_t v) {
-  char t[5]; uint8_t n = 0;
-  do { t[n++] = '0' + (v % 10); v /= 10; } while (v);
-  while (n) uart_char(t[--n]);
+void uart_text(const char *s) {
+  while (*s) uart_char(*s++);
 }
-
-/* ---------- SPI ---------- */
-static void spi_init() {
-  R_DDRB |= (1 << P_NRF_CSN) | (1 << P_RC_RST) | (1 << P_RC_SS) | (1 << P_MOSI) | (1 << P_SCK);
-  R_DDRB &= ~(1 << P_MISO);
-  R_PORTB |= (1 << P_NRF_CSN) | (1 << P_RC_SS);
-  R_SPCR = (1 << 6) | (1 << 4) | (1 << 0); // SPE, MSTR, fosc/16 = 1 MHz
+void uart_linie(const char *s) {
+  uart_text(s);
+  uart_text("\r\n");
 }
-static uint8_t spi_xfer(uint8_t b) {
-  R_SPDR = b;
-  while (!(R_SPSR & (1 << 7)));
-  return R_SPDR;
+void uart_hex(uint8_t v) {
+  const char hx[] = "0123456789ABCDEF";
+  uart_char(hx[v >> 4]);
+  uart_char(hx[v & 0x0F]);
+}
+void uart_numar(uint8_t v) {
+  if (v >= 100) uart_char('0' + v / 100);
+  if (v >= 10)  uart_char('0' + (v / 10) % 10);
+  uart_char('0' + v % 10);
 }
 
-/* ---------- Servo (Timer1) ---------- */
-static volatile uint16_t servo_ticks = SERVO_CLOSED;
-extern "C" void __vector_11(void) __attribute__((signal, used, externally_visible));
-extern "C" void __vector_12(void) __attribute__((signal, used, externally_visible));
-extern "C" void __vector_11(void) { R_OCR1B = servo_ticks; R_PORTD |= (1 << P_SERVO); }
-extern "C" void __vector_12(void) { R_PORTD &= ~(1 << P_SERVO); }
-
-static void servo_init() {
-  R_DDRD |= (1 << P_SERVO);
-  R_TCCR1A = 0;
-  R_TCCR1B = (1 << 3) | (1 << 1); // WGM12, CS11
-  R_OCR1A = 39999;
-  R_OCR1B = SERVO_CLOSED;
-  R_TIMSK1 = (1 << 1) | (1 << 2); // OCIE1A, OCIE1B
+// SPI master
+void spi_init() {
+  DDRB |= (1 << NRF_CSN) | (1 << RC_RST) | (1 << RC_SS) | (1 << PB3) | (1 << PB5);
+  DDRB &= ~(1 << PB4);                           // MISO intrare
+  PORTB |= (1 << NRF_CSN) | (1 << RC_SS);       // ambele slave-uri dezactivate
+  SPCR = (1 << SPE) | (1 << MSTR) | (1 << SPR0); // master, mod 0, f/16 = 1 MHz
 }
-static void servo_set(uint16_t t) {
-  uint8_t s = R_SREG; CLI(); servo_ticks = t; R_SREG = s;
+uint8_t spi(uint8_t b) {
+  SPDR = b;
+  while (!(SPSR & (1 << SPIF)));
+  return SPDR;
 }
-static void beep(uint16_t ms) { BUZ_ON(); delay_ms(ms); BUZ_OFF(); }
 
-/* ---------- RC522 ---------- */
+// servo cu Timer1
+// D3 nu e pin OC1A/OC1B, deci facem PWM din intreruperi:
+// COMPA (la 20 ms) -> pin HIGH, COMPB (dupa latimea impulsului) -> pin LOW
+volatile uint16_t servo_poz = SERVO_INCHIS;
+
+ISR(TIMER1_COMPA_vect) {
+  OCR1B = servo_poz;
+  PORTD |= (1 << SERVO);
+}
+ISR(TIMER1_COMPB_vect) {
+  PORTD &= ~(1 << SERVO);
+}
+
+void servo_init() {
+  DDRD |= (1 << SERVO);
+  TCCR1A = 0;
+  TCCR1B = (1 << WGM12) | (1 << CS11);   // CTC cu top in OCR1A, prescaler 8 -> 0.5 us
+  OCR1A = 39999;                         // 40000 * 0.5 us = 20 ms
+  OCR1B = SERVO_INCHIS;
+  TIMSK1 = (1 << OCIE1A) | (1 << OCIE1B);
+}
+void servo_pune(uint16_t poz) {
+  cli();               // variabila de 16 biti, o scriem cu intreruperile oprite
+  servo_poz = poz;
+  sei();
+}
+
+// LED / buzzer
+void led_verde(uint8_t on) { if (on) PORTD |= (1 << LED_V); else PORTD &= ~(1 << LED_V); }
+void led_rosu(uint8_t on)  { if (on) PORTD |= (1 << LED_R); else PORTD &= ~(1 << LED_R); }
+void bip(uint16_t ms) {
+  PORTD |= (1 << BUZ);
+  pauza_ms(ms);
+  PORTD &= ~(1 << BUZ);
+}
+
+// RFID MFRC522
 #define CommandReg     0x01
 #define ComIrqReg      0x04
 #define DivIrqReg      0x05
@@ -152,289 +155,371 @@ static void beep(uint16_t ms) { BUZ_ON(); delay_ms(ms); BUZ_OFF(); }
 #define TPrescalerReg  0x2B
 #define TReloadRegH    0x2C
 #define TReloadRegL    0x2D
-#define VersionReg     0x37
 
-static void rc_write(uint8_t reg, uint8_t val) {
-  RC_SS_L(); spi_xfer((reg << 1) & 0x7E); spi_xfer(val); RC_SS_H();
-}
-static uint8_t rc_read(uint8_t reg) {
-  RC_SS_L(); spi_xfer(((reg << 1) & 0x7E) | 0x80);
-  uint8_t v = spi_xfer(0); RC_SS_H(); return v;
-}
-static void rc_setbits(uint8_t r, uint8_t m) { rc_write(r, rc_read(r) | m); }
-static void rc_clrbits(uint8_t r, uint8_t m) { rc_write(r, rc_read(r) & ~m); }
+#define CMD_IDLE        0x00
+#define CMD_CALC_CRC    0x03
+#define CMD_TRANSCEIVE  0x0C
+#define CMD_SOFT_RESET  0x0F
 
-static void rc_init() {
-  RC_RST_L(); delay_us(10); RC_RST_H(); delay_ms(50);
-  rc_write(CommandReg, 0x0F); delay_ms(50);
-  rc_write(TModeReg, 0x80); rc_write(TPrescalerReg, 0xA9);
-  rc_write(TReloadRegH, 0x03); rc_write(TReloadRegL, 0xE8);
-  rc_write(TxASKReg, 0x40); rc_write(ModeReg, 0x3D);
-  rc_setbits(TxControlReg, 0x03);
+// adresa pe SPI la RC522: bit7 = citire, bitii 6..1 = registrul, bit0 = 0
+void rc_scrie(uint8_t reg, uint8_t val) {
+  PORTB &= ~(1 << RC_SS);
+  spi((reg << 1) & 0x7E);
+  spi(val);
+  PORTB |= (1 << RC_SS);
+}
+uint8_t rc_citeste(uint8_t reg) {
+  PORTB &= ~(1 << RC_SS);
+  spi(((reg << 1) & 0x7E) | 0x80);
+  uint8_t v = spi(0);
+  PORTB |= (1 << RC_SS);
+  return v;
 }
 
-static bool rc_transceive(const uint8_t *tx, uint8_t txLen, uint8_t *rx, uint8_t *rxLen, uint8_t txBits) {
-  rc_write(CommandReg, 0x00); rc_write(ComIrqReg, 0x7F); rc_write(FIFOLevelReg, 0x80);
-  for (uint8_t i = 0; i < txLen; i++) rc_write(FIFODataReg, tx[i]);
-  rc_write(BitFramingReg, txBits); rc_write(CommandReg, 0x0C); rc_setbits(BitFramingReg, 0x80);
-  uint16_t n = 3000;
-  for (;;) {
-    uint8_t irq = rc_read(ComIrqReg);
-    if (irq & 0x30) break;
-    if (irq & 0x01) return false;
-    if (--n == 0) return false;
+void rc_init() {
+  PORTB &= ~(1 << RC_RST);       // reset hardware
+  pauza_us(10);
+  PORTB |= (1 << RC_RST);
+  pauza_ms(50);
+
+  rc_scrie(CommandReg, CMD_SOFT_RESET);
+  pauza_ms(50);
+
+  rc_scrie(TModeReg, 0x80);       // timer intern porneste automat dupa TX
+  rc_scrie(TPrescalerReg, 0xA9);  // ~25 us pe tick
+  rc_scrie(TReloadRegH, 0x03);    // 1000 tick-uri = ~25 ms timeout
+  rc_scrie(TReloadRegL, 0xE8);
+  rc_scrie(TxASKReg, 0x40);       // modulatie 100% ASK
+  rc_scrie(ModeReg, 0x3D);        // CRC preset 0x6363 (ISO 14443A)
+  rc_scrie(TxControlReg, rc_citeste(TxControlReg) | 0x03);  // antena pornita
+}
+
+// trimite 'n_tx' octeti la card si citeste raspunsul in 'rx'
+// biti_ultim = cati biti din ultimul octet se trimit (7 pt REQA, 0 = tot octetul)
+// intoarce numarul de octeti primiti, sau -1 la eroare
+int8_t rc_transceive(const uint8_t *tx, uint8_t n_tx, uint8_t *rx, uint8_t max_rx, uint8_t biti_ultim) {
+  rc_scrie(CommandReg, CMD_IDLE);
+  rc_scrie(ComIrqReg, 0x7F);        // sterge flag-urile de intrerupere
+  rc_scrie(FIFOLevelReg, 0x80);     // goleste FIFO
+  for (uint8_t i = 0; i < n_tx; i++) rc_scrie(FIFODataReg, tx[i]);
+
+  rc_scrie(BitFramingReg, biti_ultim);
+  rc_scrie(CommandReg, CMD_TRANSCEIVE);
+  rc_scrie(BitFramingReg, biti_ultim | 0x80);   // StartSend
+
+  uint16_t asteptare = 2000;
+  while (1) {
+    uint8_t irq = rc_citeste(ComIrqReg);
+    if (irq & 0x30) break;                // RxIRq sau IdleIRq -> gata
+    if (irq & 0x01) return -1;            // TimerIRq -> niciun card
+    if (--asteptare == 0) return -1;
   }
-  if (rc_read(ErrorReg) & 0x13) return false;
-  if (rx && rxLen) {
-    uint8_t len = rc_read(FIFOLevelReg);
-    if (len > *rxLen) return false;
-    *rxLen = len;
-    for (uint8_t i = 0; i < len; i++) rx[i] = rc_read(FIFODataReg);
-  }
-  return true;
+  rc_scrie(BitFramingReg, 0x00);
+
+  if (rc_citeste(ErrorReg) & 0x13) return -1;   // BufferOvfl / Parity / Protocol
+
+  uint8_t n = rc_citeste(FIFOLevelReg);
+  if (n > max_rx) return -1;
+  for (uint8_t i = 0; i < n; i++) rx[i] = rc_citeste(FIFODataReg);
+  return n;
 }
 
-static void rc_crc(const uint8_t *d, uint8_t n, uint8_t *out) {
-  rc_write(CommandReg, 0x00); rc_write(DivIrqReg, 0x04); rc_write(FIFOLevelReg, 0x80);
-  for (uint8_t i = 0; i < n; i++) rc_write(FIFODataReg, d[i]);
-  rc_write(CommandReg, 0x03);
+void rc_crc(const uint8_t *date, uint8_t n, uint8_t *rezultat) {
+  rc_scrie(CommandReg, CMD_IDLE);
+  rc_scrie(DivIrqReg, 0x04);
+  rc_scrie(FIFOLevelReg, 0x80);
+  for (uint8_t i = 0; i < n; i++) rc_scrie(FIFODataReg, date[i]);
+  rc_scrie(CommandReg, CMD_CALC_CRC);
+
   uint16_t t = 5000;
-  while (!(rc_read(DivIrqReg) & 0x04) && --t);
-  rc_write(CommandReg, 0x00);
-  out[0] = rc_read(CRCResultRegL); out[1] = rc_read(CRCResultRegH);
+  while (!(rc_citeste(DivIrqReg) & 0x04) && --t);   // CRCIRq
+  rc_scrie(CommandReg, CMD_IDLE);
+
+  rezultat[0] = rc_citeste(CRCResultRegL);
+  rezultat[1] = rc_citeste(CRCResultRegH);
 }
 
-static bool rc_read_uid(uint8_t *uid) {
-  uint8_t rx[5], len;
-  rc_clrbits(CollReg, 0x80);
-  uint8_t reqa = 0x26; len = 2;
-  if (!rc_transceive(&reqa, 1, rx, &len, 7) || len != 2) return false;
-  uint8_t ac[2] = {0x93, 0x20}; len = 5;
-  if (!rc_transceive(ac, 2, rx, &len, 0) || len != 5) return false;
-  if ((rx[0] ^ rx[1] ^ rx[2] ^ rx[3]) != rx[4]) return false;
+// REQA -> ANTICOLLISION -> SELECT. Intoarce 1 daca a citit un UID de 4 octeti
+uint8_t rc_citeste_uid(uint8_t *uid) {
+  uint8_t rx[5];
+
+  rc_scrie(CollReg, rc_citeste(CollReg) & ~0x80);
+
+  uint8_t reqa = 0x26;
+  if (rc_transceive(&reqa, 1, rx, 2, 7) != 2) return 0;          // ATQA = 2 octeti
+
+  uint8_t anticol[2] = {0x93, 0x20};
+  if (rc_transceive(anticol, 2, rx, 5, 0) != 5) return 0;        // 4 UID + BCC
+  if ((rx[0] ^ rx[1] ^ rx[2] ^ rx[3]) != rx[4]) return 0;        // verificare BCC
+
   uint8_t sel[9] = {0x93, 0x70, rx[0], rx[1], rx[2], rx[3], rx[4], 0, 0};
-  rc_crc(sel, 7, sel + 7);
-  uint8_t sak[3]; len = 3;
-  rc_transceive(sel, 9, sak, &len, 0);
+  rc_crc(sel, 7, &sel[7]);
+  uint8_t sak[3];
+  rc_transceive(sel, 9, sak, 3, 0);     // SELECT, ca sa putem trimite HALT dupa
+
   for (uint8_t i = 0; i < 4; i++) uid[i] = rx[i];
-  return true;
+  return 1;
 }
 
-static void rc_halt() {
+// HALT - cardul nu mai raspunde pana nu e luat si pus la loc
+void rc_halt() {
   uint8_t h[4] = {0x50, 0x00, 0, 0};
-  rc_crc(h, 2, h + 2);
-  rc_transceive(h, 4, 0, 0, 0);
-  rc_write(CommandReg, 0x00);
+  rc_crc(h, 2, &h[2]);
+  uint8_t gunoi[2];
+  rc_transceive(h, 4, gunoi, 2, 0);     // la HALT cardul nu raspunde, e normal
+  rc_scrie(CommandReg, CMD_IDLE);
 }
 
-static bool is_valid_card(const uint8_t *uid) {
-  for (uint8_t i = 0; i < 4; i++) {
-    if (uid[i] != VALID_UID[i]) return false;
+uint8_t card_valid(const uint8_t *uid) {
+  for (uint8_t i = 0; i < 4; i++)
+    if (uid[i] != UID_BUN[i]) return 0;
+  return 1;
+}
+
+// nRF24L01+
+#define NRF_CONFIG      0x00
+#define NRF_EN_AA       0x01
+#define NRF_EN_RXADDR   0x02
+#define NRF_SETUP_AW    0x03
+#define NRF_SETUP_RETR  0x04
+#define NRF_RF_CH       0x05
+#define NRF_RF_SETUP    0x06
+#define NRF_STATUS      0x07
+#define NRF_RX_ADDR_P0  0x0A
+#define NRF_TX_ADDR     0x10
+#define NRF_RX_PW_P0    0x11
+#define NRF_FIFO_STATUS 0x17
+
+#define CMD_R_RX_PAYLOAD 0x61
+#define CMD_W_TX_PAYLOAD 0xA0
+#define CMD_FLUSH_TX     0xE1
+#define CMD_FLUSH_RX     0xE2
+#define CMD_NOP          0xFF
+
+#define CFG_TX  0x0E   // PWR_UP + CRC 2 octeti, PRIM_RX = 0
+#define CFG_RX  0x0F   // la fel, PRIM_RX = 1
+
+void ce(uint8_t on) { if (on) PORTD |= (1 << NRF_CE); else PORTD &= ~(1 << NRF_CE); }
+
+void nrf_scrie(uint8_t reg, uint8_t val) {
+  PORTB &= ~(1 << NRF_CSN);
+  spi(0x20 | reg);
+  spi(val);
+  PORTB |= (1 << NRF_CSN);
+}
+void nrf_scrie_buf(uint8_t reg, const uint8_t *b, uint8_t n) {
+  PORTB &= ~(1 << NRF_CSN);
+  spi(0x20 | reg);
+  for (uint8_t i = 0; i < n; i++) spi(b[i]);
+  PORTB |= (1 << NRF_CSN);
+}
+uint8_t nrf_citeste(uint8_t reg) {
+  PORTB &= ~(1 << NRF_CSN);
+  spi(reg & 0x1F);
+  uint8_t v = spi(CMD_NOP);
+  PORTB |= (1 << NRF_CSN);
+  return v;
+}
+uint8_t nrf_comanda(uint8_t c) {
+  PORTB &= ~(1 << NRF_CSN);
+  uint8_t status = spi(c);
+  PORTB |= (1 << NRF_CSN);
+  return status;
+}
+
+void nrf_init() {
+  DDRD |= (1 << NRF_CE);
+  ce(0);
+  pauza_ms(100);                     // modulul are nevoie de ~100 ms dupa alimentare
+
+  nrf_scrie(NRF_CONFIG, 0x00);       // power down cat il configuram
+  pauza_ms(5);
+  nrf_scrie(NRF_EN_AA, 0x00);        // fara auto-ACK hardware
+  nrf_scrie(NRF_EN_RXADDR, 0x01);    // doar pipe 0
+  nrf_scrie(NRF_SETUP_AW, 0x03);     // adrese de 5 octeti
+  nrf_scrie(NRF_SETUP_RETR, 0x00);   // fara retrimiteri hardware
+  nrf_scrie(NRF_RF_CH, 76);          // 2476 MHz
+  nrf_scrie(NRF_RF_SETUP, 0x26);     // 250 kbps, 0 dBm
+  nrf_scrie_buf(NRF_TX_ADDR, ADRESA_RF, 5);
+  nrf_scrie_buf(NRF_RX_ADDR_P0, ADRESA_RF, 5);
+  nrf_scrie(NRF_RX_PW_P0, 32);       // payload fix de 32 octeti
+  nrf_comanda(CMD_FLUSH_TX);
+  nrf_comanda(CMD_FLUSH_RX);
+  nrf_scrie(NRF_STATUS, 0x70);       // sterge RX_DR, TX_DS, MAX_RT
+  nrf_scrie(NRF_CONFIG, CFG_TX);
+  pauza_ms(5);                       // pornire oscilator (1.5 ms minim)
+}
+
+// trimite un pachet de 32 octeti o singura data
+void nrf_trimite(const uint8_t *pachet) {
+  ce(0);
+  nrf_scrie(NRF_CONFIG, CFG_TX);
+  pauza_us(150);
+  nrf_comanda(CMD_FLUSH_TX);
+  nrf_scrie(NRF_STATUS, 0x70);
+
+  PORTB &= ~(1 << NRF_CSN);
+  spi(CMD_W_TX_PAYLOAD);
+  for (uint8_t i = 0; i < 32; i++) spi(pachet[i]);
+  PORTB |= (1 << NRF_CSN);
+
+  ce(1);                             // puls de minim 10 us porneste emisia
+  pauza_us(20);
+  ce(0);
+
+  for (uint16_t t = 0; t < 1000; t++) {          // ~1.5 ms la 250 kbps, asteptam max ~10 ms
+    if (nrf_comanda(CMD_NOP) & 0x20) break;      // TX_DS
+    pauza_us(10);
   }
-  return true;
+  nrf_scrie(NRF_STATUS, 0x70);
 }
 
-/* ---------- nRF24L01+ (250 kbps + ACK Software prin Ecou) ---------- */
-static void nrf_wreg(uint8_t reg, uint8_t val) {
-  NRF_CSN_L(); spi_xfer(0x20 | reg); spi_xfer(val); NRF_CSN_H();
-}
-static void nrf_wreg_buf(uint8_t reg, const uint8_t *b, uint8_t n) {
-  NRF_CSN_L(); spi_xfer(0x20 | reg);
-  for (uint8_t i = 0; i < n; i++) spi_xfer(b[i]);
-  NRF_CSN_H();
-}
-static uint8_t nrf_rreg(uint8_t reg) {
-  NRF_CSN_L(); spi_xfer(reg & 0x1F); uint8_t v = spi_xfer(0xFF); NRF_CSN_H(); return v;
-}
-static uint8_t nrf_cmd(uint8_t c) {
-  NRF_CSN_L(); uint8_t s = spi_xfer(c); NRF_CSN_H(); return s;
-}
+// trece pe receptie si asteapta ecoul. 1 = a venit exact pachetul nostru inapoi
+uint8_t nrf_asteapta_ecou(const uint8_t *pachet) {
+  nrf_comanda(CMD_FLUSH_RX);
+  nrf_scrie(NRF_CONFIG, CFG_RX);
+  ce(1);
 
-static void nrf_init() {
-  R_DDRD |= (1 << P_NRF_CE);
-  NRF_CE_L(); NRF_CSN_H(); delay_ms(100);
+  uint8_t ok = 0;
+  for (uint16_t t = 0; t < TIMEOUT_ACK_MS * 10 && !ok; t++) {   // pasi de ~100 us
+    if (!(nrf_citeste(NRF_FIFO_STATUS) & 0x01)) {               // RX_EMPTY = 0 -> avem ceva
+      uint8_t primit[32];
+      PORTB &= ~(1 << NRF_CSN);
+      spi(CMD_R_RX_PAYLOAD);
+      for (uint8_t i = 0; i < 32; i++) primit[i] = spi(CMD_NOP);
+      PORTB |= (1 << NRF_CSN);
+      nrf_scrie(NRF_STATUS, 0x40);                              // sterge RX_DR
 
-  nrf_wreg(0x00, 0x00);
-  delay_ms(5);
-  nrf_wreg(0x01, 0x00); // Fara Auto-ACK hardware
-  nrf_wreg(0x02, 0x01); // Pipe 0 activ
-  nrf_wreg(0x03, 0x03); // Adresa 5 octeti
-  nrf_wreg(0x04, 0x00); // Fara retrimiteri hardware
-  nrf_wreg(0x05, 76);   // Canal 76
-  nrf_wreg(0x06, 0x26); // 250 kbps + 0 dBm
-  nrf_wreg_buf(0x10, RF_ADDR, 5); // TX_ADDR
-  nrf_wreg_buf(0x0A, RF_ADDR, 5); // RX_ADDR_P0
-  nrf_wreg(0x11, 32);   // Payload 32 octeti
-
-  nrf_cmd(0xE1);
-  nrf_cmd(0xE2);
-  nrf_wreg(0x07, 0x70);
-  nrf_wreg(0x00, 0x0E); // TX mode
-  delay_ms(5);
-}
-
-// Trimite un pachet si asteapta max ~60 ms ecoul identic de la Uno
-static bool nrf_send_and_wait_ack(const char *msg) {
-  uint8_t buf[32];
-  mem_zero(buf, 32);
-  for (uint8_t i = 0; i < 31 && msg[i]; i++) buf[i] = (uint8_t)msg[i];
-
-  // 1. Comuta pe TX si emite pachetul
-  NRF_CE_L();
-  nrf_wreg(0x00, 0x0E); // PRIM_RX = 0 (TX)
-  delay_us(150);
-  nrf_cmd(0xE1);
-  nrf_wreg(0x07, 0x70);
-
-  NRF_CSN_L();
-  spi_xfer(0xA0);
-  for (uint8_t i = 0; i < 32; i++) spi_xfer(buf[i]);
-  NRF_CSN_H();
-
-  NRF_CE_H(); delay_us(20); NRF_CE_L();
-
-  for (uint16_t t = 0; t < 5000; t++) {
-    if (nrf_cmd(0xFF) & 0x20) break;
-    delay_us(10);
-  }
-  nrf_wreg(0x07, 0x70);
-
-  // 2. Comuta imediat pe RX pentru a prinde ACK-ul (ecoul) de la Uno
-  nrf_cmd(0xE2);
-  nrf_wreg(0x00, 0x0F); // PRIM_RX = 1 (RX)
-  NRF_CE_H();
-
-  bool ack_ok = false;
-  for (uint16_t t = 0; t < 600; t++) { // ~60 ms fereastra de ascultare
-    uint8_t st = nrf_cmd(0xFF);
-    uint8_t fifo = nrf_rreg(0x17);
-    if ((st & 0x40) || !(fifo & 0x01)) {
-      char rx_msg[33];
-      NRF_CSN_L();
-      spi_xfer(0x61);
-      for (uint8_t i = 0; i < 32; i++) rx_msg[i] = (char)spi_xfer(0xFF);
-      NRF_CSN_H();
-      rx_msg[32] = 0;
-      nrf_wreg(0x07, 0x40);
-
-      if (str_eq(rx_msg, msg)) {
-        ack_ok = true;
-        break;
-      }
+      ok = 1;
+      for (uint8_t i = 0; i < 32; i++)
+        if (primit[i] != pachet[i]) ok = 0;
     }
-    delay_us(100);
+    pauza_us(100);
   }
 
-  // Revine in standby TX
-  NRF_CE_L();
-  nrf_wreg(0x00, 0x0E);
-  return ack_ok;
+  ce(0);
+  nrf_scrie(NRF_CONFIG, CFG_TX);
+  return ok;
 }
 
-// Trimite in bucla pana primeste confirmarea de la Uno
-static void nrf_send_reliable(const char *msg, bool silent) {
-  uint16_t incercari = 0;
-  while (!nrf_send_and_wait_ack(msg)) {
+// pune textul in pachet + numarul de secventa pe ultimul octet
+void fa_pachet(uint8_t *pachet, const char *text, uint8_t secv) {
+  for (uint8_t i = 0; i < 32; i++) pachet[i] = 0;
+  for (uint8_t i = 0; i < 31 && text[i]; i++) pachet[i] = text[i];
+  pachet[31] = secv;
+}
+
+// trimite pana vine ACK. max_incercari = 0 -> incearca la infinit (pt handshake)
+// intoarce numarul de incercari, sau 0 daca n-a mers
+uint8_t trimite_cu_ack(const char *text, uint8_t secv, uint8_t max_incercari) {
+  uint8_t pachet[32];
+  fa_pachet(pachet, text, secv);
+
+  uint8_t incercari = 0;
+  while (1) {
     incercari++;
-    delay_ms(40);
-  }
-  if (!silent) {
-    uart_str("    [ACK PRIMIT] Mesaj confirmat dupa ");
-    uart_dec(incercari + 1);
-    uart_ln(" incercari.");
+    nrf_trimite(pachet);
+    if (nrf_asteapta_ecou(pachet)) return incercari;
+    if (max_incercari && incercari >= max_incercari) return 0;
+    if (incercari == 255) incercari = 1;     // sa nu dea pe dinafara la handshake
+    pauza_ms(40);
   }
 }
 
-/* ===================== SETUP & LOOP ===================== */
-void setup() {
-  R_TIMSK0 = 0;
-  R_DDRD |= (1 << P_BUZ) | (1 << P_LED_V) | (1 << P_LED_R);
-  BUZ_OFF(); LED_V_OFF(); LED_R_OFF();
+// program principal
+// folosim main() in loc de setup()/loop() -> nu mai porneste nimic din Arduino
+// (Timer0 pt millis etc.), avem tot microcontrolerul pentru noi
+int main(void) {
+  DDRD |= (1 << LED_V) | (1 << LED_R) | (1 << BUZ);
+  PORTD &= ~((1 << LED_V) | (1 << LED_R) | (1 << BUZ));
 
   uart_init();
   spi_init();
   servo_init();
-  SEI();
+  sei();
+  pauza_ms(400);
 
-  delay_ms(400);
-  uart_ln("\r\n=== NOD 1: SISTEM CONTROL ACCES ===");
+  uart_linie("");
+  uart_linie("=== NOD 1: SISTEM CONTROL ACCES ===");
 
-  // Test rapid componente locale
-  LED_V_ON(); LED_R_ON();
-  beep(100); delay_ms(100); beep(100);
-  LED_V_OFF(); LED_R_OFF();
+  led_verde(1); led_rosu(1);          // test LED-uri + buzzer
+  bip(100); pauza_ms(100); bip(100);
+  led_verde(0); led_rosu(0);
 
   rc_init();
   nrf_init();
 
-  uint8_t cfg = nrf_rreg(0x00);
-  if (cfg == 0x0E) {
-    uart_ln("[OK] Hardware SPI & Radio gata.");
-  } else {
-    uart_ln("[EROARE] Verifica conexiunile SPI ale antenei!");
+  if (nrf_citeste(NRF_CONFIG) == CFG_TX) uart_linie("[OK] SPI si radio gata.");
+  else                                   uart_linie("[EROARE] Radioul nu raspunde, verifica firele SPI!");
+
+  uart_linie("[...] Astept Nod 2...");
+  trimite_cu_ack(HANDSHAKE, 0, 0);     // secventa 0 = handshake, incearca la infinit
+  uart_linie("[CONECTAT] Legatura radio cu Nod 2 confirmata!");
+  uart_linie("");
+
+  led_verde(1); bip(80); pauza_ms(150); led_verde(0);
+
+  while (1) {
+    uint8_t uid[4];
+    if (!rc_citeste_uid(uid)) {
+      pauza_ms(50);
+      continue;
+    }
+
+    uint8_t ok = card_valid(uid);
+
+    // mesajul: "ACCES PERMIS: 764B2E03" sau "ALERTA INTRUS: 764B2E03"
+    const char *inceput = ok ? "ACCES PERMIS: " : "ALERTA INTRUS: ";
+    const char hx[] = "0123456789ABCDEF";
+    char mesaj[32];
+    uint8_t k = 0;
+    while (inceput[k]) { mesaj[k] = inceput[k]; k++; }
+    for (uint8_t i = 0; i < 4; i++) {
+      mesaj[k++] = hx[uid[i] >> 4];
+      mesaj[k++] = hx[uid[i] & 0x0F];
+    }
+    mesaj[k] = 0;
+
+    uart_text("Card detectat UID: ");
+    for (uint8_t i = 0; i < 4; i++) {
+      uart_hex(uid[i]);
+      if (i < 3) uart_char(' ');
+    }
+    uart_linie("");
+
+    secventa++;
+    if (secventa == 0) secventa = 1;   // 0 e rezervat pt handshake
+
+    if (ok) {
+      uart_linie(" -> [SAFE] Acces permis, deschid usa...");
+      led_rosu(0); led_verde(1);
+      bip(120);
+      servo_pune(SERVO_DESCHIS);
+    } else {
+      uart_linie(" -> [INTRUS] Card neautorizat, trimit alerta...");
+      led_verde(0); led_rosu(1);
+      bip(100); pauza_ms(80); bip(100); pauza_ms(80); bip(100);
+    }
+
+    uint8_t n = trimite_cu_ack(mesaj, secventa, MAX_INCERCARI);
+    if (n) {
+      uart_text("    [ACK] Nod 2 a confirmat dupa ");
+      uart_numar(n);
+      uart_linie(" incercari.");
+    } else {
+      uart_linie("    [EROARE] Nod 2 nu raspunde, mesaj pierdut!");
+    }
+
+    if (ok) {
+      pauza_ms(2500);
+      servo_pune(SERVO_INCHIS);
+      led_verde(0);
+    } else {
+      pauza_ms(1500);
+      led_rosu(0);
+    }
+
+    rc_halt();
+    pauza_ms(300);
   }
-
-  // Handshake initial silencios ("Alex e tare" nu se afiseaza in Serial Monitor)
-  uart_ln("[...] Astept conexiunea cu receptorul (Nod 2)...");
-  nrf_send_reliable("Alex e tare", true);
-  uart_ln("[CONECTAT] Legatura radio confirmata cu Nod 2!\r\n");
-
-  // Semnal vizual scurt de conectare reusita
-  LED_V_ON(); beep(80); delay_ms(150); LED_V_OFF();
-}
-
-void loop() {
-  uint8_t uid[4];
-  if (!rc_read_uid(uid)) {
-    delay_ms(50);
-    return;
-  }
-
-  bool safe = is_valid_card(uid);
-  const char *prefix = safe ? "ACCES PERMIS: " : "ALERTA INTRUS: ";
-
-  char msg[32];
-  uint8_t k = 0;
-  while (prefix[k]) { msg[k] = prefix[k]; k++; }
-
-  const char *hx = "0123456789ABCDEF";
-  uart_str("Card detectat UID: ");
-  for (uint8_t i = 0; i < 4; i++) {
-    uart_hex(uid[i]); if (i < 3) uart_char(' ');
-    msg[k++] = hx[uid[i] >> 4];
-    msg[k++] = hx[uid[i] & 0x0F];
-  }
-  msg[k] = 0;
-  uart_ln("");
-
-  if (safe) {
-    // --- MOD SAFE ---
-    uart_ln(" -> [SAFE] Acces permis! Deschid usa...");
-    LED_R_OFF();
-    LED_V_ON();
-    beep(120);
-    servo_set(SERVO_OPEN);
-
-    // Trimite constant pana cand Uno confirma primirea mesajului
-    nrf_send_reliable(msg, false);
-
-    delay_ms(2500);
-    servo_set(SERVO_CLOSED);
-    LED_V_OFF();
-  } else {
-    // --- MOD INTRUS ---
-    uart_ln(" -> [INTRUS] Card neautorizat! Trimit alerta...");
-    LED_V_OFF();
-    LED_R_ON();
-    beep(100); delay_ms(80); beep(100); delay_ms(80); beep(100);
-
-    // Trimite constant pana cand Uno confirma primirea alertei
-    nrf_send_reliable(msg, false);
-
-    delay_ms(1500);
-    LED_R_OFF();
-  }
-
-  rc_halt();
-  delay_ms(300);
 }
